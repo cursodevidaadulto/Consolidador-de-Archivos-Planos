@@ -1,0 +1,6 @@
+{
+  "name": "Consolidador Web HIS-MINSA",
+  "description": "Sistema independiente de procesamiento, validación y consolidación de archivos planos HIS-MINSA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

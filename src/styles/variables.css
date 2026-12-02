@@ -1,0 +1,23 @@
+:root {
+  --azul-900: #0b2e4f;
+  --azul-700: #124a78;
+  --azul-500: #1c6ea4;
+  --azul-100: #e8f1f8;
+  --teal-500: #0f8b8d;
+  --verde-600: #2f8f4e;
+  --verde-100: #eaf6ee;
+  --ambar-600: #b8790a;
+  --ambar-100: #fef6e6;
+  --rojo-600: #c0392b;
+  --rojo-100: #fdeceb;
+  --gris-900: #1c2430;
+  --gris-600: #5b6675;
+  --gris-300: #d7dee6;
+  --gris-100: #f4f7fa;
+  --blanco: #ffffff;
+  --radio: 9px;
+  --sombra: 0 1px 3px rgba(11, 46, 79, 0.08),
+            0 1px 2px rgba(11, 46, 79, 0.06);
+  --font-sans: 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}

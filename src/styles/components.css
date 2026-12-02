@@ -1,0 +1,136 @@
+.his-header-gradient {
+  background: linear-gradient(135deg, var(--azul-900) 0%, var(--azul-700) 100%);
+  color: var(--blanco);
+}
+
+.his-card {
+  background-color: var(--blanco);
+  border: 1px solid var(--gris-300);
+  border-radius: var(--radio);
+  box-shadow: var(--sombra);
+}
+
+.his-btn-primary {
+  background-color: var(--azul-700);
+  color: var(--blanco);
+  border-radius: var(--radio);
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+              transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.his-btn-primary:hover:not(:disabled) {
+  background-color: var(--azul-900);
+}
+
+.his-btn-primary:disabled {
+  background-color: var(--gris-300);
+  color: var(--gris-600);
+  cursor: not-allowed;
+}
+
+.his-btn-secondary {
+  background-color: var(--blanco);
+  color: var(--azul-700);
+  border: 1px solid var(--gris-300);
+  border-radius: var(--radio);
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+              border-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.his-btn-secondary:hover:not(:disabled) {
+  background-color: var(--azul-100);
+  border-color: var(--azul-500);
+}
+
+.his-btn-secondary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.his-dropzone {
+  border: 1.5px dashed var(--azul-500);
+  border-radius: var(--radio);
+  background-color: var(--gris-100);
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.his-dropzone-active {
+  background-color: var(--azul-100);
+  border-color: var(--azul-700);
+}
+
+.his-progress-track {
+  background-color: var(--gris-100);
+  border: 1px solid var(--gris-300);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.his-progress-fill {
+  background: linear-gradient(90deg, var(--azul-700) 0%, var(--teal-500) 100%);
+  transition: width 180ms ease-out;
+}
+
+/* Official Google Sign-In button style per Workspace Integration guide */
+.gsi-material-button {
+  user-select: none;
+  appearance: none;
+  background-color: #ffffff;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  box-sizing: border-box;
+  color: #1f1f1f;
+  cursor: pointer;
+  font-family: 'Plus Jakarta Sans', 'Segoe UI', Roboto, Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  height: 38px;
+  letter-spacing: 0.15px;
+  outline: none;
+  overflow: hidden;
+  padding: 0 12px;
+  position: relative;
+  text-align: center;
+  transition: background-color 0.2s, border-color 0.2s, box-shadow 0.2s;
+  vertical-align: middle;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gsi-material-button:hover:not(:disabled) {
+  box-shadow: 0 1px 2px 0 rgba(60, 64, 67, 0.3), 0 1px 3px 1px rgba(60, 64, 67, 0.15);
+  background-color: #f8f9fa;
+}
+
+.gsi-material-button:disabled {
+  cursor: default;
+  background-color: #ffffff61;
+  border-color: #1f1f1f1f;
+}
+
+.gsi-material-button-content-wrapper {
+  display: flex;
+  align-items: center;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  height: 100%;
+  justify-content: center;
+  gap: 10px;
+}
+
+.gsi-material-button-icon {
+  height: 18px;
+  width: 18px;
+  min-width: 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .his-progress-fill,
+  .his-btn-primary,
+  .his-btn-secondary,
+  .his-dropzone {
+    transition: none;
+  }
+}
