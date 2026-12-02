@@ -264,6 +264,14 @@ export interface StoredReportVersionRecord {
   combinedParts: MonthlyReportFilePart[];
 }
 
+export interface PatientScopeCountEntry {
+  m: string; // Microred
+  e: string; // Establecimiento
+  u: string; // UPSS
+  d: string; // Día
+  c: number; // Count
+}
+
 export interface StoredPatientSummary {
   id: string; // `${periodKey}|${patientKey}`
   periodKey: string;
@@ -292,6 +300,7 @@ export interface StoredPatientSummary {
   microReds: string[];
   establecimientos: string[];
   upss: string[];
+  scopeCounts?: PatientScopeCountEntry[];
 }
 
 export interface AttentionSearchFilters {
@@ -306,6 +315,17 @@ export interface AttentionSearchFilters {
   nombres: string;
   dni: string;
 }
+
+export type PatientSortField =
+  | 'dni'
+  | 'fullName'
+  | 'fechaNac'
+  | 'genero'
+  | 'microRed'
+  | 'establecimiento'
+  | 'attentions';
+
+export type SortDirection = 'asc' | 'desc';
 
 export interface PatientSearchResult {
   patientKey: string;
@@ -372,7 +392,57 @@ export interface AttentionRecordRow {
 export interface FilterCatalogOptions {
   years: string[];
   months: number[];
+  days?: number[];
   microReds: string[];
   establecimientos: string[];
   upss: string[];
 }
+
+export interface PeriodRelationalFacet {
+  periodKey: string;
+  year: string;
+  month: number;
+  days: string[];
+  microReds: string[];
+  establecimientos: string[];
+  upss: string[];
+  microRedToEstabs: Record<string, string[]>;
+  estabToUpss: Record<string, string[]>;
+  microRedToUpss: Record<string, string[]>;
+}
+
+export type AttentionColumnKey =
+  | 'fechaAtencion'
+  | 'anio'
+  | 'mes'
+  | 'dia'
+  | 'microRed'
+  | 'establecimiento'
+  | 'ups'
+  | 'codigoItem'
+  | 'descripcionItem'
+  | 'dx'
+  | 'lab'
+  | 'edadReg'
+  | 'peso'
+  | 'talla'
+  | 'hb'
+  | 'lote'
+  | 'pag'
+  | 'reg'
+  | 'personal';
+
+export type NumericFilterOperator = 'eq' | 'gt' | 'gte' | 'lt' | 'lte' | 'range';
+
+export interface AttentionColumnFilterValue {
+  text?: string;
+  selectedValues?: string[];
+  dateFrom?: string;
+  dateTo?: string;
+  numOp?: NumericFilterOperator;
+  numVal?: string;
+  numMax?: string;
+  emptyMode?: 'all' | 'non_empty' | 'empty';
+}
+
+export type AttentionColumnFilters = Partial<Record<AttentionColumnKey, AttentionColumnFilterValue>>;

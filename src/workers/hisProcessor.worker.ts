@@ -2802,7 +2802,10 @@ function buildSearchArtifactsForMonth(
   const iDia = findColumnIndex(norm, ['dia']);
   const iMicro = findColumnIndex(norm, ['descripcion_microred', 'microred']);
   const iEstab = findColumnIndex(norm, ['nombre_establecimiento', 'descripcion_establecimiento']);
+  const iCodUnico = findColumnIndex(norm, ['codigo_unico']);
+  const iIdEstab = findColumnIndex(norm, ['id_establecimiento']);
   const iUps = findColumnIndex(norm, ['descripcion_ups', 'ups']);
+  const iIdUps = findColumnIndex(norm, ['id_ups']);
   const iIdPac = findColumnIndex(norm, ['id_paciente']);
   const iTipoDoc = findColumnIndex(norm, ['id_tipo_documento_paciente', 'tipo_doc_paciente']);
   const iDni = findColumnIndex(norm, ['numero_documento_paciente', 'dni']);
@@ -2828,12 +2831,27 @@ function buildSearchArtifactsForMonth(
       microSet: Set<string>;
       estabSet: Set<string>;
       upsSet: Set<string>;
+      scopeMap: Map<string, { m: string; e: string; u: string; d: string; c: number }>;
     }
   >();
 
+  const facetDays = new Set<string>();
   const facetMicroReds = new Set<string>();
   const facetEstabs = new Set<string>();
   const facetUpss = new Set<string>();
+  const microRedToEstabsMap = new Map<string, Set<string>>();
+  const estabToUpssMap = new Map<string, Set<string>>();
+  const microRedToUpssMap = new Map<string, Set<string>>();
+
+  const addRel = (map: Map<string, Set<string>>, key: string, val: string) => {
+    if (!key || !val) return;
+    let set = map.get(key);
+    if (!set) {
+      set = new Set<string>();
+      map.set(key, set);
+    }
+    set.add(val);
+  };
 
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
@@ -2844,13 +2862,23 @@ function buildSearchArtifactsForMonth(
     bucketRows[bucket].push(row);
 
     const micro = iMicro >= 0 ? (row[iMicro] ?? '').trim() : '';
-    const estab = iEstab >= 0 ? (row[iEstab] ?? '').trim() : '';
-    const ups = iUps >= 0 ? (row[iUps] ?? '').trim() : '';
+    const estab =
+      (iEstab >= 0 ? (row[iEstab] ?? '').trim() : '') ||
+      (iCodUnico >= 0 ? (row[iCodUnico] ?? '').trim() : '') ||
+      (iIdEstab >= 0 ? (row[iIdEstab] ?? '').trim() : '');
+    const ups =
+      (iUps >= 0 ? (row[iUps] ?? '').trim() : '') ||
+      (iIdUps >= 0 ? (row[iIdUps] ?? '').trim() : '');
     const dia = iDia >= 0 ? (row[iDia] ?? '').trim() : '';
 
+    if (dia) facetDays.add(dia);
     if (micro) facetMicroReds.add(micro);
     if (estab) facetEstabs.add(estab);
     if (ups) facetUpss.add(ups);
+
+    addRel(microRedToEstabsMap, micro, estab);
+    addRel(estabToUpssMap, estab, ups);
+    addRel(microRedToUpssMap, micro, ups);
 
     let entry = patientMap.get(patientKey);
     if (!entry) {
@@ -2897,6 +2925,7 @@ function buildSearchArtifactsForMonth(
         microSet: new Set<string>(),
         estabSet: new Set<string>(),
         upsSet: new Set<string>(),
+        scopeMap: new Map(),
       };
       patientMap.set(patientKey, entry);
     }
@@ -2906,6 +2935,14 @@ function buildSearchArtifactsForMonth(
     if (micro) entry.microSet.add(micro);
     if (estab) entry.estabSet.add(estab);
     if (ups) entry.upsSet.add(ups);
+
+    const scopeKey = `${micro}\u0001${estab}\u0001${ups}\u0001${dia}`;
+    const sc = entry.scopeMap.get(scopeKey);
+    if (sc) {
+      sc.c++;
+    } else {
+      entry.scopeMap.set(scopeKey, { m: micro, e: estab, u: ups, d: dia, c: 1 });
+    }
   }
 
   const patientSummaries: StoredPatientSummary[] = [];
@@ -2914,8 +2951,19 @@ function buildSearchArtifactsForMonth(
     item.summary.microReds = Array.from(item.microSet);
     item.summary.establecimientos = Array.from(item.estabSet);
     item.summary.upss = Array.from(item.upsSet);
+    if (item.scopeMap.size > 1) {
+      item.summary.scopeCounts = Array.from(item.scopeMap.values());
+    }
     patientSummaries.push(item.summary);
   }
+
+  const mapToSortedRecord = (m: Map<string, Set<string>>): Record<string, string[]> => {
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of m.entries()) {
+      out[k] = Array.from(v).sort((a, b) => a.localeCompare(b, 'es'));
+    }
+    return out;
+  };
 
   return {
     bucketRows,
@@ -2924,9 +2972,13 @@ function buildSearchArtifactsForMonth(
       periodKey,
       year: String(year),
       month,
-      microReds: Array.from(facetMicroReds),
-      establecimientos: Array.from(facetEstabs),
-      upss: Array.from(facetUpss),
+      days: Array.from(facetDays).sort((a, b) => Number(a) - Number(b)),
+      microReds: Array.from(facetMicroReds).sort((a, b) => a.localeCompare(b, 'es')),
+      establecimientos: Array.from(facetEstabs).sort((a, b) => a.localeCompare(b, 'es')),
+      upss: Array.from(facetUpss).sort((a, b) => a.localeCompare(b, 'es')),
+      microRedToEstabs: mapToSortedRecord(microRedToEstabsMap),
+      estabToUpss: mapToSortedRecord(estabToUpssMap),
+      microRedToUpss: mapToSortedRecord(microRedToUpssMap),
     },
   };
 }

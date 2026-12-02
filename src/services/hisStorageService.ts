@@ -4,6 +4,9 @@ import type {
   FilterCatalogOptions,
   MonthlyReportFilePart,
   PatientSearchResult,
+  PatientSortField,
+  PeriodRelationalFacet,
+  SortDirection,
   StoredMonthlyReportMetadata,
   StoredPatientSummary,
   StoredReportVersionRecord,
@@ -48,9 +51,13 @@ export interface StoredFilterFacetRecord {
   periodKey: string;
   year: string;
   month: number;
+  days?: string[];
   microReds: string[];
   establecimientos: string[];
   upss: string[];
+  microRedToEstabs?: Record<string, string[]>;
+  estabToUpss?: Record<string, string[]>;
+  microRedToUpss?: Record<string, string[]>;
 }
 
 export interface MonthlyPackageToPersist {
@@ -520,6 +527,102 @@ export async function getStoredPreviewRowsPage(
 }
 
 export async function getStoredFilterFacets(): Promise<FilterCatalogOptions> {
+  const periodFacets = await getStoredRelationalFacets();
+  return computeCascadingFilterOptions(periodFacets, {
+    anio: '',
+    mes: '',
+    microRed: '',
+    establecimiento: '',
+  });
+}
+
+async function backfillRelationalFacetForPeriod(
+  db: IDBDatabase,
+  existingFacet: StoredFilterFacetRecord
+): Promise<PeriodRelationalFacet> {
+  const daysSet = new Set<string>(existingFacet.days ?? []);
+  const microSet = new Set<string>(existingFacet.microReds ?? []);
+  const estabSet = new Set<string>(existingFacet.establecimientos ?? []);
+  const upsSet = new Set<string>(existingFacet.upss ?? []);
+  const microToEstab = new Map<string, Set<string>>();
+  const estabToUps = new Map<string, Set<string>>();
+  const microToUps = new Map<string, Set<string>>();
+
+  const addRel = (map: Map<string, Set<string>>, k: string, v: string) => {
+    if (!k || !v) return;
+    let s = map.get(k);
+    if (!s) {
+      s = new Set<string>();
+      map.set(k, s);
+    }
+    s.add(v);
+  };
+
+  const txChunks = db.transaction(STORE_ATTENTION_CHUNKS, 'readonly');
+  const idx = txChunks.objectStore(STORE_ATTENTION_CHUNKS).index('by_periodKey');
+  const chunks = await requestToPromise<StoredAttentionChunkRecord[]>(
+    idx.getAll(IDBKeyRange.only(existingFacet.periodKey))
+  );
+  await transactionDone(txChunks);
+
+  for (const chunk of chunks) {
+    const ext = buildRowExtractor(chunk.headers);
+    const rows = await decompressJsonPayload<string[][]>(chunk.payload, chunk.compressed);
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      const dia = ext.dia >= 0 ? (row[ext.dia] ?? '').trim() : '';
+      const micro = ext.descripcionMicroRed >= 0 ? (row[ext.descripcionMicroRed] ?? '').trim() : '';
+      const estab =
+        (ext.nombreEstablecimiento >= 0 ? (row[ext.nombreEstablecimiento] ?? '').trim() : '') ||
+        (ext.codigoUnico >= 0 ? (row[ext.codigoUnico] ?? '').trim() : '') ||
+        (ext.idEstablecimiento >= 0 ? (row[ext.idEstablecimiento] ?? '').trim() : '');
+      const ups =
+        (ext.descripcionUps >= 0 ? (row[ext.descripcionUps] ?? '').trim() : '') ||
+        (ext.idUps >= 0 ? (row[ext.idUps] ?? '').trim() : '');
+
+      if (dia) daysSet.add(dia);
+      if (micro) microSet.add(micro);
+      if (estab) estabSet.add(estab);
+      if (ups) upsSet.add(ups);
+      addRel(microToEstab, micro, estab);
+      addRel(estabToUps, estab, ups);
+      addRel(microToUps, micro, ups);
+    }
+  }
+
+  const mapToRec = (m: Map<string, Set<string>>): Record<string, string[]> => {
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of m.entries()) {
+      out[k] = Array.from(v).sort((a, b) => a.localeCompare(b, 'es'));
+    }
+    return out;
+  };
+
+  const upgraded: StoredFilterFacetRecord = {
+    periodKey: existingFacet.periodKey,
+    year: existingFacet.year,
+    month: existingFacet.month,
+    days: Array.from(daysSet).sort((a, b) => Number(a) - Number(b)),
+    microReds: Array.from(microSet).sort((a, b) => a.localeCompare(b, 'es')),
+    establecimientos: Array.from(estabSet).sort((a, b) => a.localeCompare(b, 'es')),
+    upss: Array.from(upsSet).sort((a, b) => a.localeCompare(b, 'es')),
+    microRedToEstabs: mapToRec(microToEstab),
+    estabToUpss: mapToRec(estabToUps),
+    microRedToUpss: mapToRec(microToUps),
+  };
+
+  try {
+    const saveTx = db.transaction(STORE_FILTER_FACETS, 'readwrite');
+    saveTx.objectStore(STORE_FILTER_FACETS).put(upgraded);
+    await transactionDone(saveTx);
+  } catch {
+    // Non-fatal if cache write fails
+  }
+
+  return upgraded as PeriodRelationalFacet;
+}
+
+export async function getStoredRelationalFacets(): Promise<PeriodRelationalFacet[]> {
   const db = await openHisDatabase();
   const tx = db.transaction(STORE_FILTER_FACETS, 'readonly');
   const all = await requestToPromise<StoredFilterFacetRecord[]>(
@@ -527,74 +630,221 @@ export async function getStoredFilterFacets(): Promise<FilterCatalogOptions> {
   );
   await transactionDone(tx);
 
-  const years = new Set<string>();
-  const months = new Set<number>();
-  const microReds = new Set<string>();
-  const establecimientos = new Set<string>();
-  const upss = new Set<string>();
+  const resolved: PeriodRelationalFacet[] = [];
+  for (const rec of all) {
+    if (rec.microRedToEstabs && rec.estabToUpss && rec.microRedToUpss && rec.days) {
+      resolved.push(rec as PeriodRelationalFacet);
+    } else {
+      const upgraded = await backfillRelationalFacetForPeriod(db, rec);
+      resolved.push(upgraded);
+    }
+  }
+  return resolved;
+}
 
-  for (const f of all) {
-    if (f.year) years.add(f.year);
-    if (f.month >= 1 && f.month <= 12) months.add(f.month);
-    for (const m of f.microReds) if (m) microReds.add(m);
-    for (const e of f.establecimientos) if (e) establecimientos.add(e);
-    for (const u of f.upss) if (u) upss.add(u);
+export function computeCascadingFilterOptions(
+  periodFacets: PeriodRelationalFacet[],
+  filters: Pick<AttentionSearchFilters, 'anio' | 'mes' | 'microRed' | 'establecimiento'>
+): FilterCatalogOptions {
+  const yearsSet = new Set<string>();
+  const monthsSet = new Set<number>();
+  const daysSet = new Set<number>();
+  const microRedsSet = new Set<string>();
+  const estabsSet = new Set<string>();
+  const upssSet = new Set<string>();
+
+  for (const f of periodFacets) {
+    if (f.year) yearsSet.add(f.year);
+  }
+
+  const facetsForYear = filters.anio
+    ? periodFacets.filter((f) => f.year === filters.anio)
+    : periodFacets;
+
+  for (const f of facetsForYear) {
+    if (f.month >= 1 && f.month <= 12) monthsSet.add(f.month);
+  }
+
+  const facetsForYearMonth = filters.mes
+    ? facetsForYear.filter((f) => String(f.month) === String(parseInt(filters.mes, 10)))
+    : facetsForYear;
+
+  const selectedMicroNorm = normalizeSearchToken(filters.microRed);
+  const selectedEstabNorm = normalizeSearchToken(filters.establecimiento);
+
+  for (const f of facetsForYearMonth) {
+    for (const d of f.days ?? []) {
+      const num = parseInt(d, 10);
+      if (Number.isFinite(num) && num >= 1 && num <= 31) daysSet.add(num);
+    }
+
+    for (const m of f.microReds ?? []) {
+      if (m) microRedsSet.add(m);
+    }
+
+    // Strict Microred -> Establecimiento relationship
+    if (selectedMicroNorm) {
+      for (const [mrKey, mrEstabs] of Object.entries(f.microRedToEstabs ?? {})) {
+        if (normalizeSearchToken(mrKey) === selectedMicroNorm) {
+          for (const e of mrEstabs) {
+            if (e) estabsSet.add(e);
+          }
+        }
+      }
+    } else {
+      for (const e of f.establecimientos ?? []) {
+        if (e) estabsSet.add(e);
+      }
+    }
+
+    // Strict Establecimiento / Microred -> UPSS relationship
+    if (selectedEstabNorm) {
+      for (const [estKey, estUps] of Object.entries(f.estabToUpss ?? {})) {
+        if (normalizeSearchToken(estKey) === selectedEstabNorm) {
+          for (const u of estUps) {
+            if (u) upssSet.add(u);
+          }
+        }
+      }
+    } else if (selectedMicroNorm) {
+      for (const [mrKey, mrUps] of Object.entries(f.microRedToUpss ?? {})) {
+        if (normalizeSearchToken(mrKey) === selectedMicroNorm) {
+          for (const u of mrUps) {
+            if (u) upssSet.add(u);
+          }
+        }
+      }
+    } else {
+      for (const u of f.upss ?? []) {
+        if (u) upssSet.add(u);
+      }
+    }
   }
 
   return {
-    years: Array.from(years).sort((a, b) => b.localeCompare(a)),
-    months: Array.from(months).sort((a, b) => a - b),
-    microReds: Array.from(microReds).sort((a, b) => a.localeCompare(b, 'es')),
-    establecimientos: Array.from(establecimientos).sort((a, b) => a.localeCompare(b, 'es')),
-    upss: Array.from(upss).sort((a, b) => a.localeCompare(b, 'es')),
+    years: Array.from(yearsSet).sort((a, b) => b.localeCompare(a)),
+    months: Array.from(monthsSet).sort((a, b) => a - b),
+    days: Array.from(daysSet).sort((a, b) => a - b),
+    microReds: Array.from(microRedsSet).sort((a, b) => a.localeCompare(b, 'es')),
+    establecimientos: Array.from(estabsSet).sort((a, b) => a.localeCompare(b, 'es')),
+    upss: Array.from(upssSet).sort((a, b) => a.localeCompare(b, 'es')),
   };
 }
 
-function matchesArrayToken(values: string[], queryNorm: string): boolean {
+function matchesArrayExactOrContains(values: string[], queryNorm: string): boolean {
   if (!queryNorm) return true;
-  return values.some((v) => normalizeSearchToken(v).includes(queryNorm));
+  return values.some((v) => normalizeSearchToken(v) === queryNorm);
 }
 
-function summaryMatchesFilters(
+function computeScopedStatsForSummary(
   item: StoredPatientSummary,
   filters: AttentionSearchFilters
-): boolean {
-  if (filters.anio && item.anio !== filters.anio) return false;
+): {
+  matches: boolean;
+  scopedCount: number;
+  scopedMicroReds: string[];
+  scopedEstabs: string[];
+  scopedUpss: string[];
+} {
+  if (filters.anio && item.anio !== filters.anio) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+  }
   if (filters.mes && String(parseInt(item.mes || '0', 10)) !== String(parseInt(filters.mes, 10))) {
-    return false;
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
   }
-  if (filters.dia) {
-    const targetDay = String(parseInt(filters.dia.trim(), 10));
-    const hasDay = item.days.some((d) => String(parseInt(d, 10)) === targetDay);
-    if (!hasDay) return false;
+
+  const dniQ = filters.dni.trim().toLowerCase();
+  if (dniQ && !item.dni.toLowerCase().includes(dniQ)) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
   }
-  const dniQ = filters.dni.trim();
-  if (dniQ && !item.dni.toLowerCase().includes(dniQ.toLowerCase())) return false;
 
   const patQ = normalizeSearchToken(filters.apellidoPaterno);
-  if (patQ && !normalizeSearchToken(item.apPat).includes(patQ)) return false;
+  if (patQ && !normalizeSearchToken(item.apPat).includes(patQ)) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+  }
 
   const matQ = normalizeSearchToken(filters.apellidoMaterno);
-  if (matQ && !normalizeSearchToken(item.apMat).includes(matQ)) return false;
+  if (matQ && !normalizeSearchToken(item.apMat).includes(matQ)) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+  }
 
   const nomQ = normalizeSearchToken(filters.nombres);
-  if (nomQ && !normalizeSearchToken(item.nombres).includes(nomQ)) return false;
+  if (nomQ && !normalizeSearchToken(item.nombres).includes(nomQ)) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+  }
 
+  const targetDay = filters.dia.trim() ? String(parseInt(filters.dia.trim(), 10)) : '';
   const microQ = normalizeSearchToken(filters.microRed);
-  if (microQ && !matchesArrayToken(item.microReds, microQ)) return false;
-
   const estQ = normalizeSearchToken(filters.establecimiento);
-  if (estQ && !matchesArrayToken(item.establecimientos, estQ)) return false;
-
   const upsQ = normalizeSearchToken(filters.ups);
-  if (upsQ && !matchesArrayToken(item.upss, upsQ)) return false;
 
-  return true;
+  // If patient has granular scopeCounts, evaluate exact intersection across (m, e, u, d)
+  if (item.scopeCounts && item.scopeCounts.length > 0) {
+    let scopedCount = 0;
+    const microSet = new Set<string>();
+    const estabSet = new Set<string>();
+    const upsSet = new Set<string>();
+
+    for (const sc of item.scopeCounts) {
+      if (targetDay && String(parseInt(sc.d || '0', 10)) !== targetDay) continue;
+      if (microQ && normalizeSearchToken(sc.m) !== microQ) continue;
+      if (estQ && normalizeSearchToken(sc.e) !== estQ) continue;
+      if (upsQ && normalizeSearchToken(sc.u) !== upsQ) continue;
+
+      scopedCount += sc.c;
+      if (sc.m) microSet.add(sc.m);
+      if (sc.e) estabSet.add(sc.e);
+      if (sc.u) upsSet.add(sc.u);
+    }
+
+    if (scopedCount === 0) {
+      return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+    }
+
+    return {
+      matches: true,
+      scopedCount,
+      scopedMicroReds: Array.from(microSet),
+      scopedEstabs: Array.from(estabSet),
+      scopedUpss: Array.from(upsSet),
+    };
+  }
+
+  // Single-location or legacy summary path
+  if (targetDay) {
+    const hasDay = item.days.some((d) => String(parseInt(d, 10)) === targetDay);
+    if (!hasDay) {
+      return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+    }
+  }
+  if (microQ && !matchesArrayExactOrContains(item.microReds, microQ)) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+  }
+  if (estQ && !matchesArrayExactOrContains(item.establecimientos, estQ)) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+  }
+  if (upsQ && !matchesArrayExactOrContains(item.upss, upsQ)) {
+    return { matches: false, scopedCount: 0, scopedMicroReds: [], scopedEstabs: [], scopedUpss: [] };
+  }
+
+  return {
+    matches: true,
+    scopedCount: item.attentionsCount,
+    scopedMicroReds: microQ ? item.microReds.filter((m) => normalizeSearchToken(m) === microQ) : item.microReds,
+    scopedEstabs: estQ ? item.establecimientos.filter((e) => normalizeSearchToken(e) === estQ) : item.establecimientos,
+    scopedUpss: upsQ ? item.upss.filter((u) => normalizeSearchToken(u) === upsQ) : item.upss,
+  };
 }
 
 function mergePatientSummaryIntoResult(
   targetMap: Map<string, PatientSearchResult>,
-  item: StoredPatientSummary
+  item: StoredPatientSummary,
+  scoped: {
+    scopedCount: number;
+    scopedMicroReds: string[];
+    scopedEstabs: string[];
+    scopedUpss: string[];
+  }
 ) {
   const dedupKey = item.dni ? `dni:${item.dni.trim()}` : `id:${item.patientKey}`;
   let agg = targetMap.get(dedupKey);
@@ -628,12 +878,12 @@ function mergePatientSummaryIntoResult(
     targetMap.set(dedupKey, agg);
   }
 
-  agg.totalAttentionsInScope += item.attentionsCount;
+  agg.totalAttentionsInScope += scoped.scopedCount;
   if (!agg.periods.includes(item.periodKey)) agg.periods.push(item.periodKey);
-  for (const m of item.microReds) if (m && !agg.microReds.includes(m)) agg.microReds.push(m);
-  for (const e of item.establecimientos)
+  for (const m of scoped.scopedMicroReds) if (m && !agg.microReds.includes(m)) agg.microReds.push(m);
+  for (const e of scoped.scopedEstabs)
     if (e && !agg.establecimientos.includes(e)) agg.establecimientos.push(e);
-  for (const u of item.upss) if (u && !agg.upss.includes(u)) agg.upss.push(u);
+  for (const u of scoped.scopedUpss) if (u && !agg.upss.includes(u)) agg.upss.push(u);
 
   if (!agg.historiaClinica && item.historiaClinica) agg.historiaClinica = item.historiaClinica;
   if (!agg.fichaFamiliar && item.fichaFamiliar) agg.fichaFamiliar = item.fichaFamiliar;
@@ -656,7 +906,9 @@ function mergePatientSummaryIntoResult(
 export async function searchPatientsInStorage(
   filters: AttentionSearchFilters,
   page = 1,
-  pageSize = 30
+  pageSize = 25,
+  sortField: PatientSortField = 'fullName',
+  sortDir: SortDirection = 'asc'
 ): Promise<{
   patients: PatientSearchResult[];
   totalPatients: number;
@@ -678,7 +930,6 @@ export async function searchPatientsInStorage(
   const mergedMap = new Map<string, PatientSearchResult>();
   const trimmedDni = filters.dni.trim();
 
-  // Fast indexed path when exact/nearly-exact DNI or Year+Month is provided
   if (trimmedDni.length >= 6) {
     const tx = db.transaction(STORE_PATIENT_SUMMARIES, 'readonly');
     const idx = tx.objectStore(STORE_PATIENT_SUMMARIES).index('by_dni');
@@ -689,12 +940,12 @@ export async function searchPatientsInStorage(
 
     if (exactMatches.length > 0) {
       for (const item of exactMatches) {
-        if (summaryMatchesFilters(item, filters)) {
-          mergePatientSummaryIntoResult(mergedMap, item);
+        const scoped = computeScopedStatsForSummary(item, filters);
+        if (scoped.matches) {
+          mergePatientSummaryIntoResult(mergedMap, item, scoped);
         }
       }
     } else {
-      // Fallback prefix range on DNI
       const tx2 = db.transaction(STORE_PATIENT_SUMMARIES, 'readonly');
       const idx2 = tx2.objectStore(STORE_PATIENT_SUMMARIES).index('by_dni');
       const rangeMatches = await requestToPromise<StoredPatientSummary[]>(
@@ -702,13 +953,13 @@ export async function searchPatientsInStorage(
       );
       await transactionDone(tx2);
       for (const item of rangeMatches) {
-        if (summaryMatchesFilters(item, filters)) {
-          mergePatientSummaryIntoResult(mergedMap, item);
+        const scoped = computeScopedStatsForSummary(item, filters);
+        if (scoped.matches) {
+          mergePatientSummaryIntoResult(mergedMap, item, scoped);
         }
       }
     }
   } else {
-    // Use cursor scoped by periodKey if anio+mes both given, otherwise scan patient_summaries cursor cleanly
     const periodKeysToScan = reports
       .filter((r) => {
         if (filters.anio && String(r.year) !== filters.anio) return false;
@@ -729,8 +980,9 @@ export async function searchPatientsInStorage(
             return;
           }
           const item = cursor.value as StoredPatientSummary;
-          if (summaryMatchesFilters(item, filters)) {
-            mergePatientSummaryIntoResult(mergedMap, item);
+          const scoped = computeScopedStatsForSummary(item, filters);
+          if (scoped.matches) {
+            mergePatientSummaryIntoResult(mergedMap, item, scoped);
           }
           cursor.continue();
         };
@@ -739,9 +991,37 @@ export async function searchPatientsInStorage(
     }
   }
 
-  const allPatients = Array.from(mergedMap.values()).sort((a, b) =>
-    a.fullName.localeCompare(b.fullName, 'es')
-  );
+  const factor = sortDir === 'desc' ? -1 : 1;
+  const allPatients = Array.from(mergedMap.values()).sort((a, b) => {
+    let cmp = 0;
+    switch (sortField) {
+      case 'dni':
+        cmp = (a.dni || a.idPaciente).localeCompare(b.dni || b.idPaciente, 'es');
+        break;
+      case 'fechaNac':
+        cmp = (a.fechaNac || '').localeCompare(b.fechaNac || '');
+        break;
+      case 'genero':
+        cmp = (a.genero || '').localeCompare(b.genero || '', 'es');
+        break;
+      case 'microRed':
+        cmp = (a.microReds[0] || '').localeCompare(b.microReds[0] || '', 'es');
+        break;
+      case 'establecimiento':
+        cmp = (a.establecimientos[0] || '').localeCompare(b.establecimientos[0] || '', 'es');
+        break;
+      case 'attentions':
+        cmp = a.totalAttentionsInScope - b.totalAttentionsInScope;
+        break;
+      case 'fullName':
+      default:
+        cmp = a.fullName.localeCompare(b.fullName, 'es');
+        break;
+    }
+    if (cmp !== 0) return cmp * factor;
+    return a.fullName.localeCompare(b.fullName, 'es');
+  });
+
   const totalAttentionsEstimate = allPatients.reduce(
     (acc, p) => acc + p.totalAttentionsInScope,
     0
@@ -818,17 +1098,21 @@ function rowMatchesExactFilters(
   }
   if (filters.microRed) {
     const q = normalizeSearchToken(filters.microRed);
-    if (!normalizeSearchToken(row[ext.descripcionMicroRed] ?? '').includes(q)) return false;
+    if (normalizeSearchToken(row[ext.descripcionMicroRed] ?? '') !== q) return false;
   }
   if (filters.establecimiento) {
     const q = normalizeSearchToken(filters.establecimiento);
-    const est = `${row[ext.nombreEstablecimiento] ?? ''} ${row[ext.codigoUnico] ?? ''}`;
-    if (!normalizeSearchToken(est).includes(q)) return false;
+    const est =
+      (row[ext.nombreEstablecimiento] ?? '').trim() ||
+      (row[ext.codigoUnico] ?? '').trim() ||
+      (row[ext.idEstablecimiento] ?? '').trim();
+    if (normalizeSearchToken(est) !== q) return false;
   }
   if (filters.ups) {
     const q = normalizeSearchToken(filters.ups);
-    const ups = `${row[ext.descripcionUps] ?? ''} ${row[ext.idUps] ?? ''}`;
-    if (!normalizeSearchToken(ups).includes(q)) return false;
+    const ups =
+      (row[ext.descripcionUps] ?? '').trim() || (row[ext.idUps] ?? '').trim();
+    if (normalizeSearchToken(ups) !== q) return false;
   }
   if (filters.dni.trim()) {
     if (!(row[ext.dni] ?? '').toLowerCase().includes(filters.dni.trim().toLowerCase())) {

@@ -301,8 +301,9 @@ export async function exportConsultaAtencionesToExcel(params: {
   filters: AttentionSearchFilters;
   totalPatients: number;
   singlePatient?: PatientSearchResult | null;
+  extraFilterLabels?: string[];
 }): Promise<ExportOutcome> {
-  const { headers, rows, filters, totalPatients, singlePatient } = params;
+  const { headers, rows, filters, totalPatients, singlePatient, extraFilterLabels = [] } = params;
   const generatedAt = new Date().toLocaleString('es-PE', {
     year: 'numeric',
     month: '2-digit',
@@ -323,6 +324,9 @@ export async function exportConsultaAtencionesToExcel(params: {
   if (filters.apellidoPaterno) activeFiltersList.push(`Apellido Paterno: ${filters.apellidoPaterno}`);
   if (filters.apellidoMaterno) activeFiltersList.push(`Apellido Materno: ${filters.apellidoMaterno}`);
   if (filters.nombres) activeFiltersList.push(`Nombres: ${filters.nombres}`);
+  for (const label of extraFilterLabels) {
+    if (label) activeFiltersList.push(label);
+  }
 
   const wb = XLSX.utils.book_new();
 

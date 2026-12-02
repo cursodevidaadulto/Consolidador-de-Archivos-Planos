@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -13,13 +16,16 @@ import {
 import {
   HIS_MONTHS_CATALOG,
   type AttentionSearchFilters,
-  type FilterCatalogOptions,
   type PatientSearchResult,
+  type PatientSortField,
+  type PeriodRelationalFacet,
+  type SortDirection,
   type StoredMonthlyReportMetadata,
 } from '../types/his.types';
 import {
   collectAllFilteredAttentionsForExport,
-  getStoredFilterFacets,
+  computeCascadingFilterOptions,
+  getStoredRelationalFacets,
   searchPatientsInStorage,
 } from '../services/hisStorageService';
 import { exportConsultaAtencionesToExcel } from '../services/exportService';
@@ -44,7 +50,99 @@ const EMPTY_FILTERS: AttentionSearchFilters = {
   dni: '',
 };
 
-const PATIENTS_PAGE_SIZE = 30;
+const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
+
+const LEVEL1_COLUMNS: Array<{
+  key: string;
+  label: string;
+  sortField?: PatientSortField;
+  align?: 'left' | 'center' | 'right';
+}> = [
+  { key: 'dni', label: 'DNI/Documento', sortField: 'dni', align: 'left' },
+  { key: 'fullName', label: 'Apellidos y Nombre', sortField: 'fullName', align: 'left' },
+  { key: 'fechaNac', label: 'Fecha de Nacimiento', sortField: 'fechaNac', align: 'center' },
+  { key: 'genero', label: 'Género', sortField: 'genero', align: 'center' },
+  { key: 'microRed', label: 'Microred', sortField: 'microRed', align: 'left' },
+  { key: 'establecimiento', label: 'Establecimiento', sortField: 'establecimiento', align: 'left' },
+  { key: 'attentions', label: 'Atenciones', sortField: 'attentions', align: 'right' },
+  { key: 'detalle', label: 'Detalle (Ver atenciones)', align: 'center' },
+];
+
+function reconcileDependentFilters(
+  candidate: AttentionSearchFilters,
+  periodFacets: PeriodRelationalFacet[]
+): AttentionSearchFilters {
+  const next = { ...candidate };
+
+  const afterYearOpts = computeCascadingFilterOptions(periodFacets, {
+    anio: next.anio,
+    mes: '',
+    microRed: '',
+    establecimiento: '',
+  });
+
+  if (next.mes) {
+    const mesNum = parseInt(next.mes, 10);
+    if (!afterYearOpts.months.includes(mesNum)) {
+      next.mes = '';
+    }
+  }
+
+  const afterMonthOpts = computeCascadingFilterOptions(periodFacets, {
+    anio: next.anio,
+    mes: next.mes,
+    microRed: '',
+    establecimiento: '',
+  });
+
+  if (next.dia) {
+    const diaNum = parseInt(next.dia, 10);
+    if (!(afterMonthOpts.days ?? []).includes(diaNum)) {
+      next.dia = '';
+    }
+  }
+
+  if (
+    next.microRed &&
+    !afterMonthOpts.microReds.some(
+      (m) => m.toLowerCase() === next.microRed.toLowerCase()
+    )
+  ) {
+    next.microRed = '';
+  }
+
+  const afterMicroOpts = computeCascadingFilterOptions(periodFacets, {
+    anio: next.anio,
+    mes: next.mes,
+    microRed: next.microRed,
+    establecimiento: '',
+  });
+
+  if (
+    next.establecimiento &&
+    !afterMicroOpts.establecimientos.some(
+      (e) => e.toLowerCase() === next.establecimiento.toLowerCase()
+    )
+  ) {
+    next.establecimiento = '';
+  }
+
+  const afterEstabOpts = computeCascadingFilterOptions(periodFacets, {
+    anio: next.anio,
+    mes: next.mes,
+    microRed: next.microRed,
+    establecimiento: next.establecimiento,
+  });
+
+  if (
+    next.ups &&
+    !afterEstabOpts.upss.some((u) => u.toLowerCase() === next.ups.toLowerCase())
+  ) {
+    next.ups = '';
+  }
+
+  return next;
+}
 
 export function ConsultasAtencionesModule({
   storedReports,
@@ -60,18 +158,16 @@ export function ConsultasAtencionesModule({
     ...(initialFilters ?? {}),
   }));
 
-  const [facets, setFacets] = useState<FilterCatalogOptions>({
-    years: [],
-    months: [],
-    microReds: [],
-    establecimientos: [],
-    upss: [],
-  });
-
+  const [periodFacets, setPeriodFacets] = useState<PeriodRelationalFacet[]>([]);
   const [patients, setPatients] = useState<PatientSearchResult[]>([]);
   const [totalPatients, setTotalPatients] = useState(0);
   const [totalAttentionsEstimate, setTotalAttentionsEstimate] = useState(0);
+
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(50);
+  const [sortField, setSortField] = useState<PatientSortField>('fullName');
+  const [sortDir, setSortDir] = useState<SortDirection>('asc');
+
   const [isSearching, setIsSearching] = useState(false);
   const [isExportingAll, setIsExportingAll] = useState(false);
   const [statusNotice, setStatusNotice] = useState<{
@@ -93,18 +189,65 @@ export function ConsultasAtencionesModule({
     setPage(1);
   }, [initialFilters]);
 
-  // Load distinct facet lists (Years, MicroReds, Establecimientos, UPSS) from stored reports
+  // Load relational facets from stored reports (auto-backfilling legacy months if needed)
   useEffect(() => {
     let cancelled = false;
-    getStoredFilterFacets().then((f) => {
-      if (!cancelled) setFacets(f);
+    if (storedReports.length === 0) {
+      setPeriodFacets([]);
+      return;
+    }
+    getStoredRelationalFacets().then((f) => {
+      if (!cancelled) setPeriodFacets(f);
     });
     return () => {
       cancelled = true;
     };
   }, [storedReports]);
 
-  // Execute patient search when appliedFilters or page change
+  // Compute cascading dropdown options based on current draft selections
+  const cascadingOptions = useMemo(
+    () =>
+      computeCascadingFilterOptions(periodFacets, {
+        anio: draftFilters.anio,
+        mes: draftFilters.mes,
+        microRed: draftFilters.microRed,
+        establecimiento: draftFilters.establecimiento,
+      }),
+    [
+      periodFacets,
+      draftFilters.anio,
+      draftFilters.mes,
+      draftFilters.microRed,
+      draftFilters.establecimiento,
+    ]
+  );
+
+  // Debounce text fields so typing searches smoothly while dropdowns apply immediately
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setAppliedFilters((prev) => {
+        if (
+          prev.apellidoPaterno === draftFilters.apellidoPaterno &&
+          prev.apellidoMaterno === draftFilters.apellidoMaterno &&
+          prev.nombres === draftFilters.nombres &&
+          prev.dni === draftFilters.dni &&
+          prev.anio === draftFilters.anio &&
+          prev.mes === draftFilters.mes &&
+          prev.dia === draftFilters.dia &&
+          prev.microRed === draftFilters.microRed &&
+          prev.establecimiento === draftFilters.establecimiento &&
+          prev.ups === draftFilters.ups
+        ) {
+          return prev;
+        }
+        setPage(1);
+        return { ...draftFilters };
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [draftFilters]);
+
+  // Execute patient search when appliedFilters, page, pageSize, or sorting change
   useEffect(() => {
     let cancelled = false;
     if (storedReports.length === 0) {
@@ -115,7 +258,7 @@ export function ConsultasAtencionesModule({
     }
 
     setIsSearching(true);
-    searchPatientsInStorage(appliedFilters, page, PATIENTS_PAGE_SIZE)
+    searchPatientsInStorage(appliedFilters, page, pageSize, sortField, sortDir)
       .then((res) => {
         if (cancelled) return;
         setPatients(res.patients);
@@ -137,7 +280,21 @@ export function ConsultasAtencionesModule({
     return () => {
       cancelled = true;
     };
-  }, [appliedFilters, page, storedReports]);
+  }, [appliedFilters, page, pageSize, sortField, sortDir, storedReports]);
+
+  const handleSelectFilterChange = (
+    field: 'anio' | 'mes' | 'dia' | 'microRed' | 'establecimiento' | 'ups',
+    value: string
+  ) => {
+    setStatusNotice(null);
+    const reconciled = reconcileDependentFilters(
+      { ...draftFilters, [field]: value },
+      periodFacets
+    );
+    setDraftFilters(reconciled);
+    setAppliedFilters(reconciled);
+    setPage(1);
+  };
 
   const handleSubmitSearch = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -150,6 +307,16 @@ export function ConsultasAtencionesModule({
     setStatusNotice(null);
     setDraftFilters(EMPTY_FILTERS);
     setAppliedFilters(EMPTY_FILTERS);
+    setPage(1);
+  };
+
+  const handleSort = (field: PatientSortField) => {
+    if (sortField === field) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDir(field === 'attentions' ? 'desc' : 'asc');
+    }
     setPage(1);
   };
 
@@ -195,7 +362,11 @@ export function ConsultasAtencionesModule({
     }
   };
 
-  const totalPages = Math.max(1, Math.ceil(totalPatients / PATIENTS_PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(totalPatients / pageSize));
+  const monthOptions = useMemo(() => {
+    if (cascadingOptions.months.length === 0) return HIS_MONTHS_CATALOG;
+    return HIS_MONTHS_CATALOG.filter((m) => cascadingOptions.months.includes(m.month));
+  }, [cascadingOptions.months]);
 
   if (storedReports.length === 0) {
     return (
@@ -222,6 +393,7 @@ export function ConsultasAtencionesModule({
 
   return (
     <div className="space-y-5">
+      {/* Dynamic Cascading Segmentation & Search Panel */}
       <section className="his-card p-5 space-y-4" aria-labelledby="consultas-title">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-[var(--gris-300)]">
           <div>
@@ -233,11 +405,11 @@ export function ConsultasAtencionesModule({
               CONSULTAS DE ATENCIONES
             </h2>
             <p className="text-xs text-[var(--gris-600)] mt-0.5">
-              Búsqueda rápida y combinable sobre los{' '}
+              Segmentación dinámica sobre{' '}
               <strong className="font-mono tabular-nums text-[var(--gris-900)]">
                 {storedReports.length}
               </strong>{' '}
-              reportes mensuales almacenados (sin volver a subir archivos). Haz clic en cualquier paciente para abrir su historial completo.
+              reportes consolidados almacenados. Selecciona filtros o busca por paciente para actualizar resultados al instante.
             </p>
           </div>
         </div>
@@ -252,11 +424,11 @@ export function ConsultasAtencionesModule({
               <select
                 id="f-anio"
                 value={draftFilters.anio}
-                onChange={(e) => setDraftFilters((p) => ({ ...p, anio: e.target.value }))}
+                onChange={(e) => handleSelectFilterChange('anio', e.target.value)}
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-[var(--gris-300)] rounded-[var(--radio)] font-mono tabular-nums"
               >
                 <option value="">Todos los años</option>
-                {facets.years.map((y) => (
+                {cascadingOptions.years.map((y) => (
                   <option key={y} value={y}>
                     {y}
                   </option>
@@ -264,7 +436,7 @@ export function ConsultasAtencionesModule({
               </select>
             </div>
 
-            {/* 2. Mes */}
+            {/* 2. Mes (dependiente de Año) */}
             <div className="space-y-1">
               <label htmlFor="f-mes" className="block text-[11px] font-semibold text-[var(--gris-900)]">
                 Mes
@@ -272,11 +444,11 @@ export function ConsultasAtencionesModule({
               <select
                 id="f-mes"
                 value={draftFilters.mes}
-                onChange={(e) => setDraftFilters((p) => ({ ...p, mes: e.target.value }))}
+                onChange={(e) => handleSelectFilterChange('mes', e.target.value)}
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-[var(--gris-300)] rounded-[var(--radio)]"
               >
                 <option value="">Todos los meses</option>
-                {HIS_MONTHS_CATALOG.map((m) => (
+                {monthOptions.map((m) => (
                   <option key={m.month} value={String(m.month)}>
                     {m.padded} - {m.label}
                   </option>
@@ -284,21 +456,24 @@ export function ConsultasAtencionesModule({
               </select>
             </div>
 
-            {/* 3. Día */}
+            {/* 3. Día (dependiente de Año y Mes) */}
             <div className="space-y-1">
               <label htmlFor="f-dia" className="block text-[11px] font-semibold text-[var(--gris-900)]">
                 Día
               </label>
-              <input
+              <select
                 id="f-dia"
-                type="number"
-                min={1}
-                max={31}
                 value={draftFilters.dia}
-                onChange={(e) => setDraftFilters((p) => ({ ...p, dia: e.target.value }))}
-                placeholder="Ej. 15"
+                onChange={(e) => handleSelectFilterChange('dia', e.target.value)}
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-[var(--gris-300)] rounded-[var(--radio)] font-mono tabular-nums"
-              />
+              >
+                <option value="">Todos los días</option>
+                {(cascadingOptions.days ?? []).map((d) => (
+                  <option key={d} value={String(d)}>
+                    {String(d).padStart(2, '0')}
+                  </option>
+                ))}
+              </select>
             </div>
 
             {/* 4. Microred */}
@@ -306,64 +481,63 @@ export function ConsultasAtencionesModule({
               <label htmlFor="f-microred" className="block text-[11px] font-semibold text-[var(--gris-900)]">
                 Microred
               </label>
-              <input
+              <select
                 id="f-microred"
-                type="text"
-                list="datalist-microred"
                 value={draftFilters.microRed}
-                onChange={(e) => setDraftFilters((p) => ({ ...p, microRed: e.target.value }))}
-                placeholder="Buscar Microred..."
+                onChange={(e) => handleSelectFilterChange('microRed', e.target.value)}
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-[var(--gris-300)] rounded-[var(--radio)]"
-              />
-              <datalist id="datalist-microred">
-                {facets.microReds.map((mr) => (
-                  <option key={mr} value={mr} />
+              >
+                <option value="">Todas las microredes</option>
+                {cascadingOptions.microReds.map((mr) => (
+                  <option key={mr} value={mr}>
+                    {mr}
+                  </option>
                 ))}
-              </datalist>
+              </select>
             </div>
 
-            {/* 5. Establecimiento de salud */}
+            {/* 5. Establecimiento de salud (dependiente de Microred) */}
             <div className="space-y-1">
               <label htmlFor="f-estab" className="block text-[11px] font-semibold text-[var(--gris-900)]">
                 Establecimiento de salud
               </label>
-              <input
+              <select
                 id="f-estab"
-                type="text"
-                list="datalist-estab"
                 value={draftFilters.establecimiento}
-                onChange={(e) =>
-                  setDraftFilters((p) => ({ ...p, establecimiento: e.target.value }))
-                }
-                placeholder="Nombre o código..."
+                onChange={(e) => handleSelectFilterChange('establecimiento', e.target.value)}
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-[var(--gris-300)] rounded-[var(--radio)]"
-              />
-              <datalist id="datalist-estab">
-                {facets.establecimientos.map((e) => (
-                  <option key={e} value={e} />
+              >
+                <option value="">
+                  {draftFilters.microRed
+                    ? `Todos de ${draftFilters.microRed} (${cascadingOptions.establecimientos.length})`
+                    : 'Todos los establecimientos'}
+                </option>
+                {cascadingOptions.establecimientos.map((e) => (
+                  <option key={e} value={e}>
+                    {e}
+                  </option>
                 ))}
-              </datalist>
+              </select>
             </div>
 
-            {/* 6. UPSS */}
+            {/* 6. UPSS (dependiente de Establecimiento / Microred) */}
             <div className="space-y-1">
               <label htmlFor="f-ups" className="block text-[11px] font-semibold text-[var(--gris-900)]">
                 UPSS
               </label>
-              <input
+              <select
                 id="f-ups"
-                type="text"
-                list="datalist-ups"
                 value={draftFilters.ups}
-                onChange={(e) => setDraftFilters((p) => ({ ...p, ups: e.target.value }))}
-                placeholder="Ej. MEDICINA, ENFERMERIA..."
+                onChange={(e) => handleSelectFilterChange('ups', e.target.value)}
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-[var(--gris-300)] rounded-[var(--radio)]"
-              />
-              <datalist id="datalist-ups">
-                {facets.upss.map((u) => (
-                  <option key={u} value={u} />
+              >
+                <option value="">Todas las UPSS</option>
+                {cascadingOptions.upss.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
                 ))}
-              </datalist>
+              </select>
             </div>
 
             {/* 7. Apellido paterno */}
@@ -474,7 +648,10 @@ export function ConsultasAtencionesModule({
             <div className="flex items-center gap-3 text-xs text-[var(--gris-600)] font-mono tabular-nums">
               <span className="inline-flex items-center gap-1.5">
                 <Users className="w-3.5 h-3.5 text-[var(--azul-700)]" aria-hidden="true" />
-                Pacientes: <strong className="text-[var(--gris-900)]">{totalPatients.toLocaleString('es-PE')}</strong>
+                Total pacientes encontrados:{' '}
+                <strong className="text-[var(--gris-900)]">
+                  {totalPatients.toLocaleString('es-PE')}
+                </strong>
               </span>
               <span>·</span>
               <span>
@@ -501,119 +678,188 @@ export function ConsultasAtencionesModule({
         )}
       </section>
 
-      {/* Patient Directory Results */}
+      {/* Clean 8-Column Patient Directory Results */}
       <section className="his-card p-5 space-y-4" aria-labelledby="consultas-results-title">
-        <div className="flex items-center justify-between gap-3">
-          <h3 id="consultas-results-title" className="text-sm font-bold text-[var(--azul-900)]">
-            Resultados de Pacientes
-          </h3>
-          <span className="text-xs font-mono tabular-nums text-[var(--gris-600)]">
-            Página {page.toLocaleString('es-PE')} de {totalPages.toLocaleString('es-PE')}
-          </span>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <h3 id="consultas-results-title" className="text-sm font-bold text-[var(--azul-900)]">
+              Resultados de Pacientes
+            </h3>
+            <span className="text-xs text-[var(--gris-600)] font-mono tabular-nums">
+              {totalPatients.toLocaleString('es-PE')} paciente(s) encontrado(s)
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-[var(--gris-600)]">
+              <span>Filas:</span>
+              <select
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(1);
+                }}
+                aria-label="Cantidad de pacientes por página"
+                className="px-2 py-1 text-xs bg-white border border-[var(--gris-300)] rounded-[var(--radio)] font-mono tabular-nums text-[var(--gris-900)]"
+              >
+                {PAGE_SIZE_OPTIONS.map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <span className="font-mono tabular-nums text-[var(--gris-600)]">
+              Página {page.toLocaleString('es-PE')} de {totalPages.toLocaleString('es-PE')}
+            </span>
+          </div>
         </div>
 
         {isSearching ? (
-          <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--gris-600)]">
+          <div className="py-14 flex items-center justify-center gap-2 text-xs text-[var(--gris-600)]">
             <Loader2 className="w-4 h-4 animate-spin text-[var(--azul-700)]" aria-hidden="true" />
             Consultando índice persistente de pacientes...
           </div>
         ) : patients.length === 0 ? (
-          <div className="py-12 text-center text-xs text-[var(--gris-600)] border border-dashed border-[var(--gris-300)] rounded-[var(--radio)]">
+          <div className="py-14 text-center text-xs text-[var(--gris-600)] border border-dashed border-[var(--gris-300)] rounded-[var(--radio)]">
             No se encontraron pacientes que coincidan con los filtros seleccionados.
           </div>
         ) : (
-          <div className="overflow-x-auto border border-[var(--gris-300)] rounded-[var(--radio)]">
-            <table className="his-table text-xs">
-              <thead>
+          <div className="border border-[var(--gris-300)] rounded-[var(--radio)] overflow-auto max-h-[65vh]">
+            <table className="w-full border-collapse text-xs text-left">
+              <thead className="sticky top-0 z-10 bg-[#edf2f7] border-b border-[var(--gris-300)] shadow-[0_1px_0_0_var(--gris-300)]">
                 <tr>
-                  <th className="whitespace-nowrap">DNI / Documento</th>
-                  <th className="whitespace-nowrap">Apellidos y Nombres</th>
-                  <th className="whitespace-nowrap">Fec. Nac. / Género</th>
-                  <th className="whitespace-nowrap">H.C. / Financiador</th>
-                  <th className="whitespace-nowrap">Períodos</th>
-                  <th className="whitespace-nowrap">Establecimiento(s) / UPSS</th>
-                  <th className="whitespace-nowrap text-right">Atenciones</th>
-                  <th className="whitespace-nowrap text-right">Detalle</th>
+                  {LEVEL1_COLUMNS.map((col) => {
+                    const isSorted = col.sortField && sortField === col.sortField;
+                    const alignCls =
+                      col.align === 'right'
+                        ? 'justify-end text-right'
+                        : col.align === 'center'
+                        ? 'justify-center text-center'
+                        : 'justify-start text-left';
+
+                    return (
+                      <th
+                        key={col.key}
+                        className="px-3.5 py-2.5 font-semibold text-[var(--azul-900)] whitespace-nowrap border-r border-[var(--gris-300)]/60 last:border-r-0 select-none"
+                      >
+                        {col.sortField ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSort(col.sortField!)}
+                            className={`w-full inline-flex items-center gap-1.5 hover:text-[var(--azul-700)] cursor-pointer font-semibold ${alignCls}`}
+                          >
+                            <span>{col.label}</span>
+                            {isSorted ? (
+                              sortDir === 'asc' ? (
+                                <ArrowUp className="w-3.5 h-3.5 text-[var(--azul-700)] shrink-0" aria-hidden="true" />
+                              ) : (
+                                <ArrowDown className="w-3.5 h-3.5 text-[var(--azul-700)] shrink-0" aria-hidden="true" />
+                              )
+                            ) : (
+                              <ArrowUpDown className="w-3.5 h-3.5 text-[var(--gris-600)]/55 shrink-0" aria-hidden="true" />
+                            )}
+                          </button>
+                        ) : (
+                          <div className={`w-full flex items-center ${alignCls}`}>
+                            <span>{col.label}</span>
+                          </div>
+                        )}
+                      </th>
+                    );
+                  })}
                 </tr>
               </thead>
-              <tbody>
-                {patients.map((p) => (
-                  <tr
-                    key={`${p.patientKey}_${p.dni}`}
-                    onClick={() => setSelectedPatient(p)}
-                    className="hover:bg-[var(--azul-100)]/45 cursor-pointer transition-colors"
-                  >
-                    <td className="whitespace-nowrap font-mono tabular-nums font-bold text-[var(--azul-900)]">
-                      {p.dni || p.idPaciente || '—'}
-                    </td>
-                    <td className="font-semibold text-[var(--gris-900)] min-w-[200px]">
-                      {p.fullName}
-                    </td>
-                    <td className="whitespace-nowrap font-mono tabular-nums text-[var(--gris-600)]">
-                      {p.fechaNac || '—'} · {p.genero || '—'}
-                    </td>
-                    <td className="whitespace-nowrap text-[var(--gris-600)]">
-                      {p.historiaClinica ? `HC ${p.historiaClinica}` : '—'}
-                      {p.descFinanciador ? ` · ${p.descFinanciador}` : ''}
-                    </td>
-                    <td className="whitespace-nowrap font-mono tabular-nums text-[var(--gris-600)]">
-                      {p.periods.join(', ')}
-                    </td>
-                    <td className="max-w-[240px] truncate text-[var(--gris-600)]">
-                      {p.establecimientos.slice(0, 2).join(', ') || '—'}
-                      {p.upss.length > 0 ? ` (${p.upss.slice(0, 2).join(', ')})` : ''}
-                    </td>
-                    <td className="whitespace-nowrap font-mono tabular-nums font-bold text-right text-[var(--azul-900)]">
-                      {p.totalAttentionsInScope.toLocaleString('es-PE')}
-                    </td>
-                    <td className="whitespace-nowrap text-right">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedPatient(p);
-                        }}
-                        className="his-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+              <tbody className="divide-y divide-[var(--gris-300)]/60">
+                {patients.map((p, idx) => {
+                  const stripeBg = idx % 2 === 1 ? 'bg-[#f8fafc]' : 'bg-white';
+                  const microRedText = p.microReds.join(', ') || '—';
+                  const estabText = p.establecimientos.join(', ') || '—';
+
+                  return (
+                    <tr
+                      key={`${p.patientKey}_${p.dni}`}
+                      className={`${stripeBg} hover:bg-[var(--azul-100)]/50 transition-colors`}
+                    >
+                      <td className="px-3.5 py-2.5 whitespace-nowrap font-mono tabular-nums font-semibold text-[var(--azul-900)]">
+                        {p.dni || p.idPaciente || '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-medium text-[var(--gris-900)] min-w-[220px]">
+                        {p.fullName}
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap text-center font-mono tabular-nums text-[var(--gris-600)]">
+                        {p.fechaNac || '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap text-center font-medium text-[var(--gris-900)]">
+                        {p.genero || '—'}
+                      </td>
+                      <td
+                        className="px-3.5 py-2.5 text-[var(--gris-900)] min-w-[150px] max-w-[220px] truncate"
+                        title={microRedText !== '—' ? microRedText : undefined}
                       >
-                        <Eye className="w-3.5 h-3.5 text-[var(--azul-700)]" aria-hidden="true" />
-                        Ver atenciones
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                        {microRedText}
+                      </td>
+                      <td
+                        className="px-3.5 py-2.5 text-[var(--gris-900)] min-w-[190px] max-w-[260px] truncate"
+                        title={estabText !== '—' ? estabText : undefined}
+                      >
+                        {estabText}
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap font-mono tabular-nums font-bold text-right text-[var(--azul-900)]">
+                        {p.totalAttentionsInScope.toLocaleString('es-PE')}
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap text-center">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedPatient(p)}
+                          className="his-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-[var(--azul-700)]" aria-hidden="true" />
+                          Ver atenciones
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
 
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between pt-2 border-t border-[var(--gris-300)] text-xs">
+        {totalPatients > 0 && (
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2 border-t border-[var(--gris-300)] text-xs">
             <span className="text-[var(--gris-600)] font-mono tabular-nums">
-              Mostrando {((page - 1) * PATIENTS_PAGE_SIZE + 1).toLocaleString('es-PE')} -{' '}
-              {Math.min(page * PATIENTS_PAGE_SIZE, totalPatients).toLocaleString('es-PE')} de{' '}
+              Mostrando {((page - 1) * pageSize + 1).toLocaleString('es-PE')} -{' '}
+              {Math.min(page * pageSize, totalPatients).toLocaleString('es-PE')} de{' '}
               {totalPatients.toLocaleString('es-PE')} pacientes
             </span>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={page <= 1 || isSearching}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className="his-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium cursor-pointer"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                Anterior
-              </button>
-              <button
-                type="button"
-                disabled={page >= totalPages || isSearching}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                className="his-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium cursor-pointer"
-              >
-                Siguiente
-                <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
-            </div>
+            {totalPages > 1 && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={page <= 1 || isSearching}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="his-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  Anterior
+                </button>
+                <span className="font-mono tabular-nums text-[var(--gris-900)] px-2">
+                  {page} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={page >= totalPages || isSearching}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="his-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
+                >
+                  Siguiente
+                  <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>
